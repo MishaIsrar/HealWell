@@ -1,0 +1,167 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore backend
+        run: dotnet restore HealWellBackEnd/HealWellBackEnd.sln
+
+      - name: Restore frontend
+        run: dotnet restore HealWell/HealWell.sln
+
+      - name: Publish backend
+        run: dotnet publish HealWellBackEnd/HealWellBackEnd/HealWellBackEnd.csproj -c Release -o publish/api
+
+      - name: Publish frontend
+        run: dotnet publish HealWell/HealWell/HealWell.csproj -c Release -o publish/web
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Provision EC2 server
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          JWT_KEY: ${{ secrets.JWT_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          ssh -i ~/.ssh/ec2_key "${EC2_USER}@${EC2_HOST}" \
+            "EC2_HOST='${EC2_HOST}' JWT_KEY='${JWT_KEY}' DEEPSEEK_API_KEY='${DEEPSEEK_API_KEY}' bash -s" <<'EOF'
+          set -euo pipefail
+
+          if [ -z "${JWT_KEY}" ]; then
+            echo "JWT_KEY GitHub secret is required."
+            exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y nginx rsync curl wget apt-transport-https ca-certificates
+
+          if ! command -v dotnet >/dev/null 2>&1; then
+            . /etc/os-release
+            wget "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb" -O /tmp/packages-microsoft-prod.deb
+            sudo dpkg -i /tmp/packages-microsoft-prod.deb
+            sudo apt-get update
+          fi
+
+          sudo apt-get install -y aspnetcore-runtime-8.0 dotnet-runtime-8.0
+
+          sudo mkdir -p /var/www/healwell-api /var/www/healwell-web /var/www/healwell-api/Data
+          sudo chown -R "${USER}:${USER}" /var/www/healwell-api /var/www/healwell-web
+
+          sudo tee /etc/systemd/system/healwell-api.service >/dev/null <<SERVICE
+          [Unit]
+          Description=HealWell ASP.NET Core API
+          After=network.target
+
+          [Service]
+          WorkingDirectory=/var/www/healwell-api
+          ExecStart=/usr/bin/dotnet /var/www/healwell-api/HealWellBackEnd.dll
+          Restart=always
+          RestartSec=10
+          User=${USER}
+          Environment=ASPNETCORE_ENVIRONMENT=Production
+          Environment=ASPNETCORE_URLS=http://127.0.0.1:5000
+          Environment=Jwt__Issuer=http://${EC2_HOST}/
+          Environment=Jwt__Audience=http://${EC2_HOST}/
+          Environment=Jwt__Key=${JWT_KEY}
+          Environment=DeepSeek__ApiKey=${DEEPSEEK_API_KEY}
+          Environment=DeepSeek__Model=deepseek-v4-flash
+
+          [Install]
+          WantedBy=multi-user.target
+          SERVICE
+
+          sudo tee /etc/nginx/sites-available/healwell >/dev/null <<NGINX
+          server {
+              listen 80;
+              server_name ${EC2_HOST};
+
+              root /var/www/healwell-web;
+              index index.html;
+
+              location / {
+                  try_files \$uri \$uri/ /index.html;
+              }
+
+              location ~* \\.wasm$ {
+                  default_type application/wasm;
+                  try_files \$uri =404;
+              }
+
+              location ~* \\.(dll|dat)$ {
+                  default_type application/octet-stream;
+                  try_files \$uri =404;
+              }
+
+              location /api/ {
+                  proxy_pass http://127.0.0.1:5000/api/;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host \$host;
+                  proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto \$scheme;
+              }
+
+              location /odata/ {
+                  proxy_pass http://127.0.0.1:5000/odata/;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host \$host;
+                  proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto \$scheme;
+              }
+
+              location /images/ {
+                  proxy_pass http://127.0.0.1:5000/images/;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host \$host;
+                  proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto \$scheme;
+              }
+          }
+          NGINX
+
+          sudo ln -sfn /etc/nginx/sites-available/healwell /etc/nginx/sites-enabled/healwell
+          sudo rm -f /etc/nginx/sites-enabled/default
+          sudo nginx -t
+          sudo systemctl daemon-reload
+          sudo systemctl enable nginx healwell-api
+          sudo systemctl reload nginx
+          EOF
+
+      - name: Upload backend
+        run: |
+          rsync -avz --delete --exclude Data/ -e "ssh -i ~/.ssh/ec2_key" publish/api/ "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:/var/www/healwell-api/"
+
+      - name: Upload frontend
+        run: |
+          rsync -avz --delete -e "ssh -i ~/.ssh/ec2_key" publish/web/wwwroot/ "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:/var/www/healwell-web/"
+
+      - name: Restart services
+        run: |
+          ssh -i ~/.ssh/ec2_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" "sudo systemctl restart healwell-api && sudo systemctl reload nginx && sudo systemctl status healwell-api --no-pager"
+
+      - name: Smoke test deployed frontend
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          curl -fsS "http://${EC2_HOST}/" >/dev/null
+          curl -fsS "http://${EC2_HOST}/_framework/blazor.boot.json" >/dev/null

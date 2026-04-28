@@ -1,0 +1,16 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.tmp
+
+# Build and publish output
+publish/
+artifacts/
+
+# Local secrets and environment overrides
+appsettings.Local.json
+*.Development.local.json
+.env

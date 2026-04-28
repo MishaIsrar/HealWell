@@ -117,10 +117,3 @@ Dark Theme Toggle button on top left
 (Demo)
 ![Screenshot (1126)](https://github.com/user-attachments/assets/84ae9e2e-c4a0-4274-abce-6f35a4907e2d)
 
-## Contact 
-
-
-For questions or support, please contact:
-- Project Lead: Sadia Khalil
-- Email: sadiakhalil957@gmail.com
-- GitHub: SadiaKhalil125
